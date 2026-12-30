@@ -534,7 +534,9 @@ public class RNCameraView extends CameraView implements LifecycleEventListener, 
       return;
     }
     if (hasCameraPermissions()) {
-      if ((mIsPaused && !isCameraOpened()) || mIsNew) {
+      // Not gated on isCameraOpened(): it stays true while the pause's close is still
+      // draining, and skipping start() then would leave the camera closed for good.
+      if (mIsPaused || mIsNew) {
         mIsPaused = false;
         mIsNew = false;
         start();

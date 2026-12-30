@@ -116,6 +116,50 @@ public class CameraUvc extends CameraViewImpl {
         mRetryHandler.postDelayed(mOpenRetryRunnable, OPEN_RETRY_DELAY_MS);
     }
 
+    // stop() closes asynchronously (up to ~5s), and closing drops mCtrlBlock. A start()
+    // that lands mid-close waits for onClose, or its open would be undone by the queued
+    // close. The timeout covers a close that throws before reporting onClose.
+    // Both flags are main-thread only.
+    private static final long CLOSE_TIMEOUT_MS = 6000;
+    private boolean mClosing = false;
+    private boolean mReopenAfterClose = false;
+    private final Runnable mCloseFinishedRunnable = new Runnable() {
+        @Override
+        public void run() {
+            mRetryHandler.removeCallbacks(mCloseTimeoutRunnable);
+            mClosing = false;
+            if (mReopenAfterClose) {
+                mReopenAfterClose = false;
+                openAttachedCamera();
+            }
+        }
+    };
+    // Separate from mCloseFinishedRunnable so re-arming the timeout can't cancel an
+    // onClose notification that is already queued.
+    private final Runnable mCloseTimeoutRunnable = new Runnable() {
+        @Override
+        public void run() {
+            AmpaLog.w("AMPA", "close: timed out waiting for onClose");
+            mCloseFinishedRunnable.run();
+        }
+    };
+
+    // The USBMonitor poller only fires onAttach when the device count increases, so a
+    // camera that stayed plugged in across a stop() has to be reconnected explicitly.
+    private void openAttachedCamera() {
+        if (mCameraHandler == null || mUSBMonitor == null) {
+            return;
+        }
+        if (mCtrlBlock != null) {
+            AmpaLog.d("AMPA", "start: opening camera with existing ctrlBlock");
+            mCameraHandler.open(mCtrlBlock);
+        } else {
+            AmpaLog.d("AMPA", "start: no ctrlBlock, reconnecting attached camera");
+            mOpenRetryCount = 0;
+            requestCameraPermission(getFirstCameraDevice());
+        }
+    }
+
     /**
      * Handler to execute camera related methods sequentially on private thread
      */
@@ -152,6 +196,7 @@ public class CameraUvc extends CameraViewImpl {
         @Override
         public void onClose(){
             AmpaLog.d("AMPA", "callback onClose: camera closed");
+            mRetryHandler.post(mCloseFinishedRunnable);
             mCallback.onCameraClosed();
         }
         @Override
@@ -369,9 +414,12 @@ public class CameraUvc extends CameraViewImpl {
 
         @Override
         public void onDisconnect(final UsbDevice device, final UsbControlBlock ctrlBlock) {
+            // destroy() can null the field at any point, including while the closer
+            // thread below is still running.
+            final UVCCameraHandler handler = mCameraHandler;
             AmpaLog.d("AMPA", "onDisconnect: device=" + device.getDeviceName()
-                + " isPreviewing=" + (mCameraHandler != null && mCameraHandler.isPreviewing()));
-            if (mCameraHandler != null) {
+                + " isPreviewing=" + (handler != null && handler.isPreviewing()));
+            if (handler != null) {
                 // stopPreview() blocks the caller on mSync.wait() until the native
                 // uvc_stop_streaming drain completes (~5s). Run off the main thread
                 // so React Navigation exit animations don't stutter.
@@ -382,15 +430,14 @@ public class CameraUvc extends CameraViewImpl {
                     public void run() {
                         AmpaLog.d("AMPA", "UvcCamera-Close: thread started for "
                             + (closingDevice != null ? closingDevice.getDeviceName() : "null"));
-                        if (mCameraHandler != null) {
-                            if (mCameraHandler.isPreviewing()) {
-                                stopCaptureSession();
-                            }
-                            // Identity-aware close: MSG_CLOSE will be skipped on the
-                            // camera handler thread if a faster MSG_OPEN has already
-                            // replaced mUVCCamera with a camera for a different device.
-                            mCameraHandler.close(closingDevice);
+                        if (handler.isPreviewing()) {
+                            AmpaLog.d("AMPA", "UvcCamera-Close: stopping preview");
+                            handler.stopPreview();
                         }
+                        // Identity-aware close: MSG_CLOSE will be skipped on the
+                        // camera handler thread if a faster MSG_OPEN has already
+                        // replaced mUVCCamera with a camera for a different device.
+                        handler.close(closingDevice);
                         AmpaLog.d("AMPA", "UvcCamera-Close: thread finished after "
                             + (android.os.SystemClock.elapsedRealtime() - t0) + "ms");
                     }
@@ -444,7 +491,8 @@ public class CameraUvc extends CameraViewImpl {
         // setAspectRatio(mInitialRatio);
         // mInitialRatio = null;
 
-        if (mIsNew || !mUSBMonitor.isRegistered()) {
+        final boolean registering = mIsNew || !mUSBMonitor.isRegistered();
+        if (registering) {
             // Re-register after onSurfaceDestroyed unregistered the monitor — it is
             // the only attach detector, so leaving it unregistered permanently kills
             // reconnect for this view. register() is internally idempotent and resets
@@ -454,11 +502,17 @@ public class CameraUvc extends CameraViewImpl {
             mUSBMonitor.register();
             mIsNew = false;
         }
-        if (mCtrlBlock != null) {
-            AmpaLog.d("AMPA", "start: opening camera with existing ctrlBlock");
-            mCameraHandler.open(mCtrlBlock);
+        if (mClosing) {
+            AmpaLog.d("AMPA", "start: close in progress, reopening once it finishes");
+            mReopenAfterClose = true;
+            mRetryHandler.removeCallbacks(mCloseTimeoutRunnable);
+            mRetryHandler.postDelayed(mCloseTimeoutRunnable, CLOSE_TIMEOUT_MS);
+        } else if (mCameraHandler.isOpened()) {
+            AmpaLog.d("AMPA", "start: camera already open");
+        } else if (registering && mCtrlBlock == null) {
+            AmpaLog.d("AMPA", "start: no ctrlBlock yet, waiting for USBMonitor");
         } else {
-            AmpaLog.d("AMPA", "start: no ctrlBlock yet");
+            openAttachedCamera();
         }
         // if (mUVCCameraView != null)
         //     mUVCCameraView.onResume();
@@ -485,7 +539,14 @@ public class CameraUvc extends CameraViewImpl {
             }
         }
         mTrackingPending = false;
+        mReopenAfterClose = false;
         if (mCameraHandler != null) {
+            if (mCameraHandler.isOpened()) {
+                // Anything still pending belongs to an earlier close.
+                mRetryHandler.removeCallbacks(mCloseFinishedRunnable);
+                mRetryHandler.removeCallbacks(mCloseTimeoutRunnable);
+                mClosing = true;
+            }
             if (mIsRecording) {
                 mCameraHandler.stopRecording();
                 mIsRecording = false;
@@ -508,6 +569,8 @@ public class CameraUvc extends CameraViewImpl {
     @Override
     void destroy() {
         mRetryHandler.removeCallbacks(mOpenRetryRunnable);
+        mRetryHandler.removeCallbacks(mCloseFinishedRunnable);
+        mRetryHandler.removeCallbacks(mCloseTimeoutRunnable);
         if (mCameraHandler != null) {
             mCameraHandler.release();
             mCameraHandler = null;
